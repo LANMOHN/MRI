@@ -1,1 +1,119 @@
-notepad "D:\My Work\opencode\HGG-demo-practice\.github\workflows\fetch-lumiere.yml"
+name: fetch-lumiere
+
+# 用 GitHub 的服务器替你下载（它在美国，能访问 figshare），
+# 切成 1.9 GB 分卷传到 Release，你在国内用加速镜像下载。
+#
+# 用法：
+#   1. 新建一个 public 仓库（空仓库即可），把本文件放到 .github/workflows/fetch-lumiere.yml
+#   2. 仓库 Settings -> Actions -> General -> Workflow permissions 选 "Read and write permissions"
+#   3. Actions 页面 -> fetch-lumiere -> Run workflow，填 URL（默认就是你要的那个文件）
+#   4. 跑完后到 Releases 下载 part_00.bin / part_01.bin ...
+#   5. 合并分卷（PowerShell）：
+#        Get-ChildItem part_*.bin | Sort-Object Name |
+#          ForEach-Object { $fs=[IO.File]::Open("mri_seg.zip","Append"); $in=[IO.File]::OpenRead($_.FullName); $in.CopyTo($fs); $in.Close(); $fs.Close() }
+#   6. 校验：把第 4 步 Release 说明里的 sha256 和本地算的对比
+#
+# 注意：分卷大小 < 2 GB（GitHub 单个 Release 附件上限 2 GB）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "要下载的文件直链"
+        required: true
+        default: "https://springernature.figshare.com/ndownloader/files/38249697"
+      part_mb:
+        description: "每个分卷多少 MB（<=1900）"
+        required: false
+        default: "1900"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      URL: ${{ inputs.url }}
+      PART_MB: ${{ inputs.part_mb }}
+    steps:
+      - name: 检查磁盘
+        run: |
+          df -h /
+          echo "可用空间（KB）：$(df -k / | awk 'NR==2{print $4}')"
+
+      - name: 读取文件大小
+        id: head
+        run: |
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          SIZE=$(curl -sSIL --max-time 60 -A "$UA" "$URL" | awk 'BEGIN{IGNORECASE=1}/^content-length:/{v=$2}END{gsub(/\r/,"",v);print v+0}')
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "文件大小：$SIZE 字节"
+          if [ "$SIZE" -le 0 ]; then
+            echo "::error::拿不到文件大小（可能被 403 拦截或需要跳转），请先在能访问的网络下确认直链。"
+            exit 1
+          fi
+          echo "分卷大小：$PART_MB MB"
+
+      - name: 建立 Release
+        id: rel
+        run: |
+          TAG="lumiere-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "LUMIERE $TAG" \
+            --notes "source: $URL
+          total_bytes: ${{ steps.head.outputs.size }}
+          分卷合并后请核对大小。" \
+            --latest
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release 已创建：$TAG"
+
+      - name: 分块下载并逐块上传
+        run: |
+          set -uo pipefail
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          SIZE=${{ steps.head.outputs.size }}
+          TAG=${{ steps.rel.outputs.tag }}
+          PART=$(( PART_MB * 1024 * 1024 ))
+
+          start=0
+          i=0
+          while [ "$start" -lt "$SIZE" ]; do
+            end=$(( start + PART - 1 ))
+            if [ "$end" -ge "$SIZE" ]; then end=$(( SIZE - 1 )); fi
+            name=$(printf "part_%02d.bin" "$i")
+            echo ">>> $name  bytes $start-$end"
+
+            ok=0
+            for try in 1 2 3 4 5 6; do
+              curl -fL --connect-timeout 30 --max-time 3000 \
+                   --speed-time 180 --speed-limit 1024 \
+                   -A "$UA" -r "$start-$end" -o "$name" "$URL" && ok=1 && break
+              echo "    第 $try 次失败，20 秒后重试..."
+              sleep 20
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::$name 下载失败，Release 里已上传的分卷可以先用，重跑会新建一个 Release。"
+              exit 1
+            fi
+
+            expect=$(( end - start + 1 ))
+            got=$(stat -c%s "$name")
+            if [ "$got" -ne "$expect" ]; then
+              echo "::error::$name 大小不对：期望 $expect，实际 $got"
+              exit 1
+            fi
+
+            gh release upload "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --clobber
+            rm -f "$name"
+            echo "    已上传 $name"
+
+            start=$(( end + 1 ))
+            i=$(( i + 1 ))
+          done
+
+          echo "全部分卷上传完成，共 $i 块。"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY"
